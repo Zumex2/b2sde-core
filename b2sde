@@ -1,0 +1,413 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd -- "${B2SDE_ROOT:-$SCRIPT_DIR}" && pwd)"
+BUILD_DIR="$ROOT_DIR/.b2sde"
+CACHE_DIR="$BUILD_DIR/cache/sources"
+STAGE_DIR="$BUILD_DIR/stage"
+BUILD_ROOT_DIR="$BUILD_DIR/build-root"
+WORK_DIR="$BUILD_DIR/work"
+MANIFEST_DIR="$BUILD_DIR/manifests"
+ROOTFS_DIR="$BUILD_DIR/rootfs"
+HOST_ARCH="$(uname -m)"
+CC="${CC:-cc}"
+SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
+
+export ROOT_DIR HOST_ARCH CC
+
+usage() {
+  cat <<'EOF'
+Usage:
+  ./b2sde list
+  ./b2sde build PACKAGE [PACKAGE ...]
+  ./b2sde image PACKAGE [PACKAGE ...]
+  ./b2sde clean
+  ./b2sde help
+
+Set B2SDE_ROOT to use a different distribution tree. Package build recipes
+run as the current user; never run this tool as root for untrusted recipes.
+EOF
+}
+
+declare -A PKG_LOADED=()
+declare -A PKG_VERSION_MAP=()
+declare -A PKG_SOURCE_URL_MAP=()
+declare -A PKG_SOURCE_SHA256_MAP=()
+declare -A PKG_SOURCE_TYPE_MAP=()
+declare -A PKG_SOURCE_FILE_MAP=()
+declare -A PKG_BUILD_FN_MAP=()
+declare -A PKG_INSTALL_FN_MAP=()
+declare -A PKG_BUILD_DEPS_MAP=()
+declare -A PKG_RUNTIME_DEPS_MAP=()
+declare -A RESOLVE_STATE=()
+declare -A RUNTIME_RESOLVE_STATE=()
+declare -A MERGE_DEP_STATE=()
+declare -a BUILD_ORDER=()
+declare -a RUNTIME_ORDER=()
+
+error() {
+  printf 'b2sde: %s\n' "$*" >&2
+  return 1
+}
+
+valid_package_name() {
+  [[ "$1" =~ ^[a-z0-9][a-z0-9+.-]*$ ]]
+}
+
+load_package() {
+  local name="$1"
+  local recipe="$ROOT_DIR/packages/$name/package.sh"
+  local PKG_NAME=""
+  local PKG_VERSION=""
+  local PKG_SOURCE_URL=""
+  local PKG_SOURCE_SHA256=""
+  local PKG_SOURCE_TYPE="none"
+  local PKG_SOURCE_FILE=""
+  local PKG_BUILD_FN=""
+  local PKG_INSTALL_FN=""
+  local -a PKG_BUILD_DEPS=()
+  local -a PKG_RUNTIME_DEPS=()
+
+  [[ -n "${PKG_LOADED[$name]-}" ]] && return 0
+  valid_package_name "$name" || error "invalid package name: $name"
+  [[ -f "$recipe" ]] || error "package recipe not found: $recipe"
+  source "$recipe"
+
+  [[ "$PKG_NAME" == "$name" ]] || error "$recipe: PKG_NAME must be $name"
+  [[ "$PKG_VERSION" =~ ^[a-zA-Z0-9.+_-]+$ ]] || error "$recipe: invalid PKG_VERSION"
+  [[ "$PKG_BUILD_FN" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || error "$recipe: invalid PKG_BUILD_FN"
+  [[ "$PKG_INSTALL_FN" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || error "$recipe: invalid PKG_INSTALL_FN"
+
+  case "$PKG_SOURCE_TYPE" in
+    none)
+      [[ -z "$PKG_SOURCE_URL" && -z "$PKG_SOURCE_SHA256" && -z "$PKG_SOURCE_FILE" ]] ||
+        error "$recipe: source URL, checksum, and file must be empty for source type none"
+      ;;
+    raw)
+      [[ "$PKG_SOURCE_SHA256" =~ ^[a-fA-F0-9]{64}$ ]] ||
+        error "$recipe: raw sources require a SHA-256 checksum"
+      [[ "$PKG_SOURCE_URL" =~ ^(https?|file):// ]] ||
+        error "$recipe: source URL must use https, http, or file"
+      [[ "$PKG_SOURCE_FILE" =~ ^[a-zA-Z0-9._+-]+$ ]] ||
+        error "$recipe: raw sources require a simple PKG_SOURCE_FILE name"
+      ;;
+    archive)
+      [[ "$PKG_SOURCE_SHA256" =~ ^[a-fA-F0-9]{64}$ ]] ||
+        error "$recipe: archives require a SHA-256 checksum"
+      [[ "$PKG_SOURCE_URL" =~ ^(https?|file):// ]] ||
+        error "$recipe: source URL must use https, http, or file"
+      [[ -z "$PKG_SOURCE_FILE" ]] || error "$recipe: PKG_SOURCE_FILE is only for raw sources"
+      ;;
+    *)
+      error "$recipe: PKG_SOURCE_TYPE must be none, raw, or archive"
+      ;;
+  esac
+
+  PKG_LOADED["$name"]=1
+  PKG_VERSION_MAP["$name"]="$PKG_VERSION"
+  PKG_SOURCE_URL_MAP["$name"]="$PKG_SOURCE_URL"
+  PKG_SOURCE_SHA256_MAP["$name"]="${PKG_SOURCE_SHA256,,}"
+  PKG_SOURCE_TYPE_MAP["$name"]="$PKG_SOURCE_TYPE"
+  PKG_SOURCE_FILE_MAP["$name"]="$PKG_SOURCE_FILE"
+  PKG_BUILD_FN_MAP["$name"]="$PKG_BUILD_FN"
+  PKG_INSTALL_FN_MAP["$name"]="$PKG_INSTALL_FN"
+  PKG_BUILD_DEPS_MAP["$name"]="${PKG_BUILD_DEPS[*]}"
+  PKG_RUNTIME_DEPS_MAP["$name"]="${PKG_RUNTIME_DEPS[*]}"
+}
+
+resolve_package() {
+  local name="$1"
+  local dependency
+
+  load_package "$name"
+  case "${RESOLVE_STATE[$name]-}" in
+    done) return 0 ;;
+    visiting) error "dependency cycle detected at package: $name" ;;
+  esac
+  RESOLVE_STATE["$name"]="visiting"
+  for dependency in ${PKG_BUILD_DEPS_MAP[$name]} ${PKG_RUNTIME_DEPS_MAP[$name]}; do
+    resolve_package "$dependency"
+  done
+  RESOLVE_STATE["$name"]="done"
+  BUILD_ORDER+=("$name")
+}
+
+resolve_runtime_package() {
+  local name="$1"
+  local dependency
+
+  load_package "$name"
+  case "${RUNTIME_RESOLVE_STATE[$name]-}" in
+    done) return 0 ;;
+    visiting) error "runtime dependency cycle detected at package: $name" ;;
+  esac
+  RUNTIME_RESOLVE_STATE["$name"]="visiting"
+  for dependency in ${PKG_RUNTIME_DEPS_MAP[$name]}; do
+    resolve_runtime_package "$dependency"
+  done
+  RUNTIME_RESOLVE_STATE["$name"]="done"
+  RUNTIME_ORDER+=("$name")
+}
+
+download_source() {
+  local name="$1"
+  local checksum="${PKG_SOURCE_SHA256_MAP[$name]}"
+  local cached="$CACHE_DIR/$checksum"
+  local temp_file
+  local actual
+
+  mkdir -p -- "$CACHE_DIR"
+  if [[ -f "$cached" ]]; then
+    actual="$(sha256sum -- "$cached" | cut -d ' ' -f 1)"
+    if [[ "$actual" == "$checksum" ]]; then
+      printf '    cached source verified\n' >&2
+      printf '%s\n' "$cached"
+      return 0
+    fi
+    rm -f -- "$cached"
+  fi
+
+  temp_file="$(mktemp "$CACHE_DIR/.download.XXXXXX")"
+  if ! curl --fail --location --silent --show-error \
+    --proto '=https,http,file' "${PKG_SOURCE_URL_MAP[$name]}" --output "$temp_file"; then
+    rm -f -- "$temp_file"
+    error "source download failed for $name"
+  fi
+  actual="$(sha256sum -- "$temp_file" | cut -d ' ' -f 1)"
+  if [[ "$actual" != "$checksum" ]]; then
+    rm -f -- "$temp_file"
+    error "SHA-256 mismatch for $name: expected $checksum, got $actual"
+  fi
+  mv -- "$temp_file" "$cached"
+  printf '%s\n' "$cached"
+}
+
+prepare_source() {
+  local name="$1"
+  local source_dir="$2"
+  local cached
+  local member
+  local component
+  local -a components=()
+
+  mkdir -p -- "$source_dir"
+  case "${PKG_SOURCE_TYPE_MAP[$name]}" in
+    none) ;;
+    raw)
+      cached="$(download_source "$name")"
+      install -m 0644 -- "$cached" "$source_dir/${PKG_SOURCE_FILE_MAP[$name]}"
+      ;;
+    archive)
+      cached="$(download_source "$name")"
+      while IFS= read -r member; do
+        [[ "$member" != /* ]] || error "$name: archive contains an absolute path"
+        IFS='/' read -r -a components <<< "$member"
+        for component in "${components[@]}"; do
+          [[ "$component" != ".." ]] || error "$name: archive contains a parent path"
+        done
+      done < <(tar -tf "$cached")
+      tar -xf "$cached" -C "$source_dir" --no-same-owner --no-same-permissions
+      ;;
+  esac
+}
+
+merge_stage() {
+  local name="$1"
+  local stage="$2"
+  local destination_root="$3"
+  local source
+  local relative
+  local destination
+
+  while IFS= read -r -d '' source; do
+    relative="${source#"$stage"/}"
+    [[ "$relative" != *$'\n'* ]] || error "$name: staged paths may not contain newlines"
+    destination="$destination_root/$relative"
+    if [[ -e "$destination" || -L "$destination" ]]; then
+      if [[ -d "$source" && ! -L "$source" && -d "$destination" && ! -L "$destination" ]]; then
+        continue
+      fi
+      error "$name: staged path conflicts with an installed package: /$relative"
+    fi
+  done < <(find "$stage" -mindepth 1 -print0)
+  cp -a -- "$stage/." "$destination_root/"
+}
+
+merge_build_dependency() {
+  local name="$1"
+  local dependency
+
+  [[ "${MERGE_DEP_STATE[$name]-}" == "done" ]] && return 0
+  MERGE_DEP_STATE["$name"]="done"
+  for dependency in ${PKG_BUILD_DEPS_MAP[$name]} ${PKG_RUNTIME_DEPS_MAP[$name]}; do
+    merge_build_dependency "$dependency"
+  done
+  merge_stage "$name" "$STAGE_DIR/$name" "$PKG_BUILD_ROOT"
+}
+
+write_package_manifest() {
+  local name="$1"
+  local stage="$2"
+  local file
+
+  {
+    printf 'package=%s\nversion=%s\narch=%s\n' "$name" "${PKG_VERSION_MAP[$name]}" "$HOST_ARCH"
+    while IFS= read -r -d '' file; do
+      file="${file#"$stage"/}"
+      [[ "$file" != *$'\n'* ]] || error "$name: staged paths may not contain newlines"
+      printf '/%s\n' "$file"
+    done < <(find "$stage" \( -type f -o -type l \) -print0 | LC_ALL=C sort -z)
+  } >"$MANIFEST_DIR/$name.manifest"
+}
+
+build_packages() {
+  local name
+  local work
+  local source_dir
+  local package_build_dir
+  local stage
+  local build_function
+  local install_function
+  local dependency
+  local PKG_NAME
+  local PKG_VERSION
+  local PKG_SOURCE_DIR
+  local PKG_BUILD_DIR
+  local PKG_BUILD_ROOT
+  local PKG_STAGE_DIR
+
+  (($# > 0)) || error "build requires at least one package"
+  BUILD_ORDER=()
+  RUNTIME_ORDER=()
+  RESOLVE_STATE=()
+  RUNTIME_RESOLVE_STATE=()
+  MERGE_DEP_STATE=()
+  for name in "$@"; do
+    resolve_package "$name"
+    resolve_runtime_package "$name"
+  done
+
+  rm -rf -- "$ROOTFS_DIR" "$STAGE_DIR" "$BUILD_ROOT_DIR" "$MANIFEST_DIR"
+  mkdir -p -- "$ROOTFS_DIR" "$STAGE_DIR" "$BUILD_ROOT_DIR" "$WORK_DIR" "$MANIFEST_DIR"
+
+  for name in "${BUILD_ORDER[@]}"; do
+    work="$(mktemp -d "$WORK_DIR/$name.XXXXXX")"
+    source_dir="$work/source"
+    package_build_dir="$work/build"
+    stage="$STAGE_DIR/$name"
+    PKG_BUILD_ROOT="$BUILD_ROOT_DIR/$name"
+    mkdir -p -- "$package_build_dir" "$PKG_BUILD_ROOT"
+    mkdir -p -- "$stage"
+
+    MERGE_DEP_STATE=()
+    for dependency in ${PKG_BUILD_DEPS_MAP[$name]} ${PKG_RUNTIME_DEPS_MAP[$name]}; do
+      merge_build_dependency "$dependency"
+    done
+
+    PKG_NAME="$name"
+    PKG_VERSION="${PKG_VERSION_MAP[$name]}"
+    PKG_SOURCE_DIR="$source_dir"
+    PKG_BUILD_DIR="$package_build_dir"
+    PKG_STAGE_DIR="$stage"
+    export PKG_BUILD_ROOT PKG_NAME PKG_VERSION PKG_SOURCE_DIR PKG_BUILD_DIR PKG_STAGE_DIR
+
+    printf '==> %s-%s (%s)\n' "$name" "$PKG_VERSION" "$HOST_ARCH"
+    prepare_source "$name" "$source_dir"
+    build_function="${PKG_BUILD_FN_MAP[$name]}"
+    install_function="${PKG_INSTALL_FN_MAP[$name]}"
+    declare -F "$build_function" >/dev/null || error "$name: build function is missing: $build_function"
+    declare -F "$install_function" >/dev/null || error "$name: install function is missing: $install_function"
+    "$build_function"
+    "$install_function"
+    write_package_manifest "$name" "$stage"
+    rm -rf -- "$work"
+  done
+
+  for name in "${RUNTIME_ORDER[@]}"; do
+    stage="$STAGE_DIR/$name"
+    merge_stage "$name" "$stage" "$ROOTFS_DIR"
+  done
+
+  mkdir -p -- "$ROOTFS_DIR/etc"
+  [[ ! -e "$ROOTFS_DIR/etc/b2sde-release" && ! -L "$ROOTFS_DIR/etc/b2sde-release" ]] ||
+    error "package files may not replace /etc/b2sde-release"
+  {
+    printf 'NAME="B2SDE"\nVERSION="0.1"\n'
+    printf 'ARCH="%s"\n' "$HOST_ARCH"
+  } >"$ROOTFS_DIR/etc/b2sde-release"
+}
+
+list_packages() {
+  local recipe
+  local name
+  local count=0
+  shopt -s nullglob
+  for recipe in "$ROOT_DIR"/packages/*/package.sh; do
+    name="${recipe%/package.sh}"
+    name="${name##*/}"
+    load_package "$name"
+    printf '%-20s %s\n' "$name" "${PKG_VERSION_MAP[$name]}"
+    count=$((count + 1))
+  done
+  shopt -u nullglob
+  ((count > 0)) || error "no packages found under $ROOT_DIR/packages"
+}
+
+create_image() {
+  local image_dir="$BUILD_DIR/images"
+  local image="$image_dir/b2sde-$HOST_ARCH.tar.gz"
+  local manifest="$image_dir/b2sde-$HOST_ARCH.manifest"
+  local temp_image
+  local status
+  local name
+
+  [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]] || error "SOURCE_DATE_EPOCH must be a non-negative integer"
+  mkdir -p -- "$image_dir"
+  build_packages "$@"
+  {
+    printf 'distribution=B2SDE\narchitecture=%s\n' "$HOST_ARCH"
+    for name in "${RUNTIME_ORDER[@]}"; do
+      cat -- "$MANIFEST_DIR/$name.manifest"
+      printf '\n'
+    done
+  } >"$manifest"
+  temp_image="$(mktemp "$image_dir/.image.XXXXXX")"
+  if tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
+    -C "$ROOTFS_DIR" -cf - . | gzip -n >"$temp_image"; then
+    mv -- "$temp_image" "$image"
+  else
+    status=$?
+    rm -f -- "$temp_image"
+    error "image creation failed"
+    return "$status"
+  fi
+  printf 'Image: %s\nManifest: %s\n' "$image" "$manifest"
+}
+
+command="${1:-help}"
+if (($#)); then shift; fi
+
+case "$command" in
+  help|-h|--help)
+    usage
+    ;;
+  list)
+    list_packages
+    ;;
+  build)
+    build_packages "$@"
+    printf 'Root filesystem: %s\n' "$ROOTFS_DIR"
+    ;;
+  image)
+    create_image "$@"
+    ;;
+  clean)
+    rm -rf -- "$BUILD_DIR"
+    printf 'Removed build state: %s\n' "$BUILD_DIR"
+    ;;
+  *)
+    usage >&2
+    error "unknown command: $command"
+    ;;
+esac
